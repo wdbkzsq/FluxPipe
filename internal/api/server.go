@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/fluxpipe/fluxpipe/internal/model"
@@ -26,6 +27,7 @@ func New(repo *store.Store, logger *slog.Logger) http.Handler {
 	s.mux.HandleFunc("GET /api/v1/tasks", s.listTasks)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.getTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/actions/{action}", s.transition)
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/scale", s.scale)
 	return s.logging(s.mux)
 }
 
@@ -43,7 +45,22 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name and topic are required")
 		return
 	}
-	task, err := s.repo.CreateTask(r.Context(), req)
+	if req.Mode == "" {
+		req.Mode = "cdc"
+	}
+	if req.Replicas == 0 {
+		req.Replicas = 1
+	}
+	if req.Replicas < 1 || req.Replicas > 100 || (req.Mode != "cdc" && req.Mode != "bounded") ||
+		(req.Mode == "bounded" && (req.Limit < 1 || req.Limit > 1000000 || !regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_]*$").MatchString(req.SourceTable))) {
+		writeError(w, http.StatusBadRequest, "invalid mode, replicas, limit or source_table")
+		return
+	}
+	task, err := s.repo.Create(r.Context(), req, r.Header.Get("Idempotency-Key"), actor(r))
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		s.logger.Error("create task", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to create task")
@@ -77,13 +94,17 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transition(w http.ResponseWriter, r *http.Request) {
-	statuses := map[string]string{"start": "RUNNING", "resume": "RUNNING", "pause": "PAUSED", "stop": "STOPPED"}
-	status, ok := statuses[r.PathValue("action")]
+	statuses := map[string]bool{"start": true, "resume": true, "pause": true, "stop": true}
+	_, ok := statuses[r.PathValue("action")]
 	if !ok {
 		writeError(w, http.StatusBadRequest, "action must be start, pause, resume, or stop")
 		return
 	}
-	task, err := s.repo.SetStatus(r.Context(), r.PathValue("id"), status)
+	task, err := s.repo.Transition(r.Context(), r.PathValue("id"), r.PathValue("action"), r.Header.Get("Idempotency-Key"), actor(r))
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return
@@ -93,7 +114,32 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to change task state")
 		return
 	}
-	writeJSON(w, http.StatusOK, task)
+	writeJSON(w, http.StatusAccepted, task)
+}
+
+func actor(r *http.Request) string { return "api:" + r.RemoteAddr }
+func (s *Server) scale(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Replicas int `json:"replicas"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Replicas < 1 || req.Replicas > 100 {
+		writeError(w, 400, "replicas must be 1..100")
+		return
+	}
+	if err := s.repo.SetReplicas(r.Context(), r.PathValue("id"), req.Replicas); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, 404, err.Error())
+		} else {
+			writeError(w, 500, "scale failed")
+		}
+		return
+	}
+	t, err := s.repo.GetTask(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, 500, "query failed")
+		return
+	}
+	writeJSON(w, 202, t)
 }
 
 func (s *Server) logging(next http.Handler) http.Handler {
